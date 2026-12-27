@@ -9,19 +9,25 @@ export function remoteDatabase(runId:string):Database{
  let queue:Promise<unknown>=Promise.resolve();const execute=(rows:any[])=>{const next=queue.then(()=>rawExecute(rows));queue=next.catch(()=>{});return next;};
  return {query:async(sql,params=[])=>{const r=await execute([{sql,params}]);return r[0].results;},batch:async rows=>{await execute(rows);}};
 }
-export function r2Store(){
+export function r2Store(options:{retryDelayMs?:number}={}){
  const account=required('CLOUDFLARE_ACCOUNT_ID'),bucket=required('R2_BUCKET'),access=required('R2_ACCESS_KEY_ID'),secret=required('R2_SECRET_ACCESS_KEY');
  const digest=(s:string|Uint8Array)=>createHash('sha256').update(s).digest('hex');const hmac=(key:string|Uint8Array,s:string)=>createHmac('sha256',key).update(s).digest();
  const encode=(s:string)=>encodeURIComponent(s).replace(/[!'()*]/g,c=>'%'+c.charCodeAt(0).toString(16).toUpperCase());
  const budget=Number(process.env.R2_BUCKET_BUDGET_BYTES??1000000000);if(!Number.isFinite(budget)||budget<1||budget>1000000000)throw Error('invalid_r2_bucket_budget');
  const objects=new Map<string,number>(),etags=new Map<string,string>();let used=0,inventory:Promise<void>|undefined;
- const request=async(method:'PUT'|'GET',key:string,body=new Uint8Array(),query:Record<string,string>={},condition:{ifMatch?:string;ifNoneMatch?:string}={})=>{
+ const send=async(method:'PUT'|'GET',key:string,body=new Uint8Array(),query:Record<string,string>={},condition:{ifMatch?:string;ifNoneMatch?:string}={})=>{
   const url=new URL(`https://${account}.r2.cloudflarestorage.com/${encode(bucket)}/${key.split('/').map(encode).join('/')}`);
   const canonicalQuery=Object.keys(query).sort().map(k=>encode(k)+'='+encode(query[k])).join('&');url.search=canonicalQuery;
   const date=new Date().toISOString().replace(/[:-]|\.\d{3}/g,''),day=date.slice(0,8),payload=digest(body),scope=`${day}/auto/s3/aws4_request`;
   const signedValues:Record<string,string>={host:url.host,'x-amz-content-sha256':payload,'x-amz-date':date,...(condition.ifMatch?{'if-match':condition.ifMatch}:{}),...(condition.ifNoneMatch?{'if-none-match':condition.ifNoneMatch}:{})};const keys=Object.keys(signedValues).sort(),headers=keys.map(k=>k+':'+signedValues[k]+'\n').join(''),names=keys.join(';'),canonical=[method,url.pathname,canonicalQuery,headers,names,payload].join('\n');
   const signed=hmac(hmac(hmac(hmac('AWS4'+secret,day),'auto'),'s3'),'aws4_request');const signature=createHmac('sha256',signed).update(['AWS4-HMAC-SHA256',date,scope,digest(canonical)].join('\n')).digest('hex');
   const response=await fetch(url,{method,headers:{...(condition.ifMatch?{'if-match':condition.ifMatch}:{}),...(condition.ifNoneMatch?{'if-none-match':condition.ifNoneMatch}:{}),'x-amz-date':date,'x-amz-content-sha256':payload,authorization:`AWS4-HMAC-SHA256 Credential=${access}/${scope}, SignedHeaders=${names}, Signature=${signature}`},body:method==='PUT'?body:undefined,signal:AbortSignal.timeout(60000)});if(!response.ok)throw Error('R2 '+method+' HTTP '+response.status);if(response.headers.get('etag'))etags.set(key,response.headers.get('etag')!);return new Uint8Array(await response.arrayBuffer());
+ };
+ // Transient R2 faults (network, timeout, 429/5xx) are retried. A conditional PUT
+ // is not: a lost reply may hide a success, and its retry would then report 412.
+ const request:typeof send=async(method,key,body,query,condition={})=>{
+  for(let attempt=1;;attempt++)try{return await send(method,key,body,query,condition);}
+  catch(error){const permanent=/^Error: R2 (GET|PUT) HTTP (?!429|5\d\d)/.test(String(error));if(attempt>=3||permanent||condition.ifMatch||condition.ifNoneMatch)throw error;console.warn('R2_REQUEST_RETRY',JSON.stringify({attempt,method,error:String(error)}));await new Promise(resolve=>setTimeout(resolve,(options.retryDelayMs??2000)*attempt));}
  };
  const decode=(s:string)=>s.replace(/&lt;/g,'<').replace(/&gt;/g,'>').replace(/&quot;/g,'"').replace(/&apos;/g,"'").replace(/&amp;/g,'&');
  async function measure(){let token='';for(let page=0;page<100;page++){

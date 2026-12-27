@@ -35,7 +35,11 @@ jobs:
     if: (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/feat/r2-first-serving') && vars.R2_BUCKET != ''
     runs-on: ubuntu-24.04
     timeout-minutes: 45
-    steps:
+    outputs: &sync-outputs
+      outcome: ${{ steps.sync.outputs.outcome }}
+    env:
+      R2_RETRY_ON_NEW_RUNNER: 'true'
+    steps: &sync-steps
       - uses: actions/checkout@v6
       - uses: actions/setup-node@v6
         with:
@@ -43,6 +47,7 @@ jobs:
           cache: npm
       - run: npm ci
       - name: Collect changed files, validate and atomically publish R2 index
+        id: sync
         run: npm run sync:r2
         env:
           CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
@@ -53,11 +58,32 @@ jobs:
           R2_FORCE_SHA: ${{ inputs.force_sha == true && 'true' || 'false' }}
           R2_ALLOW_LIST_SHRINK: ${{ inputs.allow_list_shrink == true && 'true' || 'false' }}
 
+  # ALIO is unreachable from some GitHub runners for the whole life of the runner.
+  # Each retry is a separate job so that it gets a new one; the last one may fail.
+  sync-retry-1:
+    needs: sync
+    if: needs.sync.outputs.outcome == 'alio_unreachable'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    outputs: *sync-outputs
+    env:
+      R2_RETRY_ON_NEW_RUNNER: 'true'
+    steps: *sync-steps
+  sync-retry-2:
+    needs: sync-retry-1
+    if: needs.sync-retry-1.outputs.outcome == 'alio_unreachable'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    outputs: *sync-outputs
+    steps: *sync-steps
+
   # Derived D1 copy of the published R2 catalog (docs/d1-derived-index.md).
   # Cheap when nothing changed: two reads and no writes.
   d1-mirror:
-    needs: sync
-    if: github.ref == 'refs/heads/main' && vars.D1_DATABASE_ID != ''
+    needs: [sync, sync-retry-1, sync-retry-2]
+    if: >-
+      !cancelled() && github.ref == 'refs/heads/main' && vars.D1_DATABASE_ID != '' &&
+      (needs.sync.outputs.outcome == 'done' || needs.sync-retry-1.outputs.outcome == 'done' || needs.sync-retry-2.outputs.outcome == 'done')
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     concurrency:

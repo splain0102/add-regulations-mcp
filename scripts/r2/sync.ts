@@ -1,7 +1,7 @@
 import {appendFileSync} from 'node:fs';
 import {r2Store} from '../d1/remote';
 import {collectOfflineList} from '../offline-index-build';
-import {metadataUnchanged,rawProofFresh,preferredDocuments,regulationId,activeDocuments,listShrink,applyMembership} from './freshness';
+import {metadataUnchanged,rawProofFresh,preferredDocuments,regulationId,activeDocuments,listShrink,applyMembership,lastVerified} from './freshness';
 import {collectCatalog,type Prior} from '../d1/collect';
 import {hash} from '../d1/records';
 import {BUILD_VERSION} from '../../src/build-info';
@@ -13,8 +13,8 @@ import {buildCrossAttachmentWarnings} from '../../src/regulation-core/cross-atta
 import {buildR2Catalog,type StoredDocument} from './build';
 import {optionalObject,publishR2} from './publish';
 const store=r2Store(),run=crypto.randomUUID(),started_at=new Date().toISOString(),checkpointKey='r2-index/checkpoint.json',deadline=Date.now()+20*60000;
-const saved=new Map<string,StoredDocument>(),details=new Map<string,any>();let pending_titles:string[]=[],pending_ids:string[]=[],removed_titles:string[]=[],processed=0,total=0,raw_verified=0;
-const status=(data:any)=>store('PUT',STATUS,new TextEncoder().encode(JSON.stringify({run,started_at,build_version:BUILD_VERSION,pending_titles,pending_ids,removed_titles,processed,total,raw_verified,...data})));
+const saved=new Map<string,StoredDocument>(),details=new Map<string,any>();let outcome='failed',verified:{catalog_sha?:string;last_verified_at?:string}={};let pending_titles:string[]=[],pending_ids:string[]=[],removed_titles:string[]=[],processed=0,total=0,raw_verified=0;
+const status=(data:any)=>store('PUT',STATUS,new TextEncoder().encode(JSON.stringify({run,started_at,build_version:BUILD_VERSION,pending_titles,pending_ids,removed_titles,processed,total,raw_verified,...verified,...data})));
 const markPending=(id:string,title:string)=>{if(!pending_ids.includes(id)){pending_ids.push(id);pending_titles.push(title);}};
 // Refuse a list that drops too many active regulations at once; the previous
 // catalog keeps serving. R2_ALLOW_LIST_SHRINK=true accepts a confirmed mass repeal.
@@ -23,8 +23,9 @@ try{
  const previous:R2Head|undefined=await optionalObject(store,ROOT),etag=store.etag(ROOT),checkpoint=await optionalObject(store,checkpointKey)??{entries:{}};
  if(process.env.R2_BOOTSTRAP_ONLY==='true'&&previous){console.log('R2_BOOTSTRAP_ALREADY_PUBLISHED',JSON.stringify({count:previous.count,snapshot:previous.catalog.sha256}));process.exit(0);}
  const entries:Record<string,{snapshot_key:string;raw_checked_at?:string}>=checkpoint.entries??{},current:Record<string,string>=checkpoint.current??{};let activeCatalog:any;
+ if(previous){activeCatalog=await optionalObject(store,previous.catalog.key);verified={catalog_sha:previous.catalog.sha256,last_verified_at:lastVerified(await optionalObject(store,STATUS),previous.catalog.sha256,activeCatalog?.verified_at)};}
  await status({status:'building'});
- let skip=false;if(previous){activeCatalog=await optionalObject(store,previous.catalog.key);const items=await collectOfflineList();total=items.length;guard(activeCatalog,items);skip=metadataUnchanged(activeCatalog,checkpoint,items,Date.now(),process.env.R2_FORCE_SHA==='true');}
+ let skip=false;if(previous){const items=await collectOfflineList();total=items.length;guard(activeCatalog,items);skip=metadataUnchanged(activeCatalog,checkpoint,items,Date.now(),process.env.R2_FORCE_SHA==='true');}
  if(skip){await status({status:'published',check_type:'metadata',catalog_sha:previous!.catalog.sha256,last_list_verified_at:new Date().toISOString(),finished_at:new Date().toISOString(),count:total});console.log('R2_METADATA_UNCHANGED',JSON.stringify({total,downloads:0,document_parses:0}));}
  else {
  const keys=await store.list('parsed/');
@@ -76,5 +77,8 @@ try{
   await status({status:'published',finished_at:new Date().toISOString(),count:head.count,active_count:built.catalog.documents.filter(d=>d.status!=='repealed').length,changes});console.log('R2_SYNC_PUBLISHED',JSON.stringify({...head,changes}));
  }
  }
-}catch(error:any){console.error('R2_SYNC_FAILED',String(error));try{await status({status:'failed',error_code:error?.code??'r2_sync_failed',message:String(error).slice(0,300),...error?.shrink?{warnings:[{code:'list_shrink_guard',...error.shrink}]}:{},finished_at:new Date().toISOString()});}catch{console.error('R2_STATUS_WRITE_FAILED');}process.exitCode=1;}
-finally{if(process.env.GITHUB_STEP_SUMMARY)appendFileSync(process.env.GITHUB_STEP_SUMMARY,`R2 sync: processed ${processed}/${total}. See R2_SYNC_PUBLISHED for full publication; checkpoint/failure preserves the previous active index.\n`);}
+ outcome='done';
+}catch(error:any){if(error?.code==='alio_unreachable')outcome='alio_unreachable';console.error('R2_SYNC_FAILED',String(error));try{await status({status:'failed',error_code:error?.code??'r2_sync_failed',message:String(error).slice(0,300),...error?.shrink?{warnings:[{code:'list_shrink_guard',...error.shrink}]}:{},finished_at:new Date().toISOString()});}catch{console.error('R2_STATUS_WRITE_FAILED');}
+ // The workflow starts another job, on another runner, for this outcome only.
+ if(outcome==='alio_unreachable'&&process.env.R2_RETRY_ON_NEW_RUNNER==='true')console.log('::warning::이 실행 서버에서 ALIO에 접속하지 못해 새 서버에서 다시 시도합니다.');else process.exitCode=1;}
+finally{if(process.env.GITHUB_OUTPUT)appendFileSync(process.env.GITHUB_OUTPUT,`outcome=${outcome}\n`);if(process.env.GITHUB_STEP_SUMMARY)appendFileSync(process.env.GITHUB_STEP_SUMMARY,`R2 sync: processed ${processed}/${total}. See R2_SYNC_PUBLISHED for full publication; checkpoint/failure preserves the previous active index.\n`);}

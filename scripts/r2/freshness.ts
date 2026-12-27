@@ -42,3 +42,11 @@ export function applyMembership(catalog:any,items:any[],now=new Date().toISOStri
  }
  return {states,absent:[...previous.keys()].filter(id=>!present.has(id)),summary};
 }
+// When the served catalog last matched ALIO, carried through runs that never
+// reached ALIO. Any other failure or known pending change breaks the chain.
+export function lastVerified(status:any,catalogSha:string,catalogVerifiedAt:string|undefined):string|undefined{
+ if(!status||Date.parse(status.started_at??'')<Date.parse(catalogVerifiedAt??''))return catalogVerifiedAt;
+ if(status.pending_ids?.length)return undefined;
+ if(status.status==='published')return status.check_type==='metadata'&&status.catalog_sha===catalogSha?status.last_list_verified_at:catalogVerifiedAt;
+ return (status.status==='building'||status.error_code==='alio_unreachable')&&status.catalog_sha===catalogSha?status.last_verified_at:undefined;
+}

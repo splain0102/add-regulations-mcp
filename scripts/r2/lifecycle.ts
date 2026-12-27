@@ -24,11 +24,12 @@ const bucket={get:async(key:string)=>{const f=join(dir,'r2',encodeURIComponent(k
 const tool=async(name:string,input:any={})=>((await runR2Tool(new R2Reader(bucket),name,{compact:false,...input},'lifecycle')) as any).structuredContent;
 const results:{scenario:string;check:string;expected:string;actual:string;pass:boolean}[]=[];
 const check=(scenario:string,name:string,expected:string,actual:unknown,pass:boolean)=>{results.push({scenario,check:name,expected,actual:typeof actual==='string'?actual:JSON.stringify(actual),pass});};
-function sync(scenario:object){
+function sync(scenario:object,env:Record<string,string>={}){
+ rmSync(join(dir,'output'),{force:true});
  writeFileSync(join(dir,'scenario.json'),JSON.stringify(scenario));rmSync(join(dir,'requests.log'),{force:true});rmSync(join(dir,'acceptance.log'),{force:true});
- const run=spawnSync(process.execPath,['--import','./scripts/test-loader.mjs','--import','./scripts/r2/lifecycle-mock.mjs','scripts/r2/sync.ts'],{env:{...process.env,LIFECYCLE_DIR:dir,CLOUDFLARE_ACCOUNT_ID:'lifecycle',R2_BUCKET:'lifecycle',R2_ACCESS_KEY_ID:'x',R2_SECRET_ACCESS_KEY:'x',R2_FORCE_SHA:'false',R2_BOOTSTRAP_ONLY:'false',GITHUB_STEP_SUMMARY:''},encoding:'utf8',timeout:300000});
+ const run=spawnSync(process.execPath,['--import','./scripts/test-loader.mjs','--import','./scripts/r2/lifecycle-mock.mjs','scripts/r2/sync.ts'],{env:{...process.env,LIFECYCLE_DIR:dir,CLOUDFLARE_ACCOUNT_ID:'lifecycle',R2_BUCKET:'lifecycle',R2_ACCESS_KEY_ID:'x',R2_SECRET_ACCESS_KEY:'x',R2_FORCE_SHA:'false',R2_BOOTSTRAP_ONLY:'false',GITHUB_STEP_SUMMARY:'',GITHUB_OUTPUT:join(dir,'output'),R2_RETRY_ON_NEW_RUNNER:'false',...env},encoding:'utf8',timeout:300000});
  const out=run.stdout+run.stderr,requests=existsSync(join(dir,'requests.log'))?readFileSync(join(dir,'requests.log'),'utf8').trim().split('\n').filter(Boolean).map(l=>JSON.parse(l)):[];
- return {code:run.status,published:/R2_SYNC_PUBLISHED/.test(out),unchanged:/R2_METADATA_UNCHANGED/.test(out),failed:out.match(/R2_SYNC_FAILED (.*)/)?.[1],downloads:requests.filter((r:any)=>r.alio==='download').length,downloadedFiles:requests.filter((r:any)=>r.alio==='download').map((r:any)=>r.fileNo),acceptance:existsSync(join(dir,'acceptance.log'))?readFileSync(join(dir,'acceptance.log'),'utf8').trim():''};
+ return {code:run.status,outcome:existsSync(join(dir,'output'))?readFileSync(join(dir,'output'),'utf8').trim():'',published:/R2_SYNC_PUBLISHED/.test(out),unchanged:/R2_METADATA_UNCHANGED/.test(out),failed:out.match(/R2_SYNC_FAILED (.*)/)?.[1],downloads:requests.filter((r:any)=>r.alio==='download').length,downloadedFiles:requests.filter((r:any)=>r.alio==='download').map((r:any)=>r.fileNo),acceptance:existsSync(join(dir,'acceptance.log'))?readFileSync(join(dir,'acceptance.log'),'utf8').trim():''};
 }
 const names=async()=>(await tool('list_regulations',{limit:500})).results?.map((r:any)=>r.regulationName)??[];
 const idxOf=(r:any)=>r?.sourceUrl?new URL(r.sourceUrl).searchParams.get('idx'):r?.error?.code;
@@ -71,9 +72,25 @@ try{
  check('목록 부분응답','반영 중단, 기존 유지','sync 실패, 4건 유지',{failed:s.failed,count:(await names()).length},!s.published&&(await names()).length===before.length);
  s=sync({rows:[A,B2,C2,N],listStatus:522});
  check('목록 조회 실패(522)','반영 중단, 기존 유지','sync 실패, 4건 유지',{failed:s.failed,count:(await names()).length},!s.published&&(await names()).length===before.length);
- s=sync({rows:[A]});
+ const statusFile=join(dir,'r2',encodeURIComponent('r2-index/status.json')),R=[A,B2,C2,N];
+ s=sync({rows:R});
+ s=sync({rows:R,unreachable:true},{R2_RETRY_ON_NEW_RUNNER:'true'});
+ let d=await tool('diagnose_alio_list');
+ check('ALIO 접속 불가','새 서버 재시도 요청(작업은 실패 처리 안 함)','exit 0, outcome=alio_unreachable',{code:s.code,outcome:s.outcome},s.code===0&&s.outcome==='outcome=alio_unreachable');
+ check('ALIO 접속 불가','12시간 안이면 ready, 실패 기록은 남음','ready, failed',{index:d.index_status,last:d.last_sync_status,error:d.last_error},d.index_status==='ready'&&d.last_sync_status==='failed'&&/alio_unreachable.*fetch failed/.test(d.last_error));
+ s=sync({rows:R,unreachable:true});
+ check('ALIO 접속 불가','마지막 재시도도 실패하면 작업 실패','exit 1',{code:s.code,outcome:s.outcome},s.code===1&&s.outcome==='outcome=alio_unreachable');
+ const aged=JSON.parse(readFileSync(statusFile,'utf8'));writeFileSync(statusFile,JSON.stringify({...aged,last_verified_at:new Date(Date.now()-13*3600000).toISOString()}));
+ s=sync({rows:R,unreachable:true});d=await tool('diagnose_alio_list');
+ check('ALIO 접속 불가','연속 실패로 12시간이 지나면 stale','stale',{index:d.index_status,at:d.lastVerifiedAt},d.index_status==='stale');
+ s=sync({rows:R});d=await tool('diagnose_alio_list');
+ check('ALIO 접속 회복','ready, 작업 성공','ready, outcome=done',{index:d.index_status,outcome:s.outcome},d.index_status==='ready'&&s.code===0&&s.outcome==='outcome=done');
+ s=sync({rows:[A]},{R2_RETRY_ON_NEW_RUNNER:'true'});
+ check('목록 급감(4→1)','새 서버 재시도 대상 아님','exit 1, outcome=failed',{code:s.code,outcome:s.outcome},s.code===1&&s.outcome==='outcome=failed');
  const shrinkDiag=await tool('diagnose_alio_list');
  check('목록 급감(4→1)','반영 중단(누락 5% 초과)·경고','게시 안 함, 4건 유지, list_shrink_guard',{published:s.published,failed:s.failed,count:(await names()).length,warning:shrinkDiag.warnings?.[0]?.code},!s.published&&(await names()).length===before.length&&shrinkDiag.warnings?.[0]?.code==='list_shrink_guard');
+ s=sync({rows:R,unreachable:true});d=await tool('diagnose_alio_list');
+ check('목록 급감 뒤 접속 불가','앞선 실패를 ready로 덮지 않음','stale',{index:d.index_status},shrinkDiag.index_status==='stale'&&d.index_status==='stale');
  s=sync({rows:[A,B2,C2,N,{...N,idx:'990003',attachments:[{name:'신설 시험규정(2024년도 2월 16일 개정).hwp',fileNo:'990001'}]}]});
  const same=await tool('search_regulations',{query:'신설 시험규정'});
  check('동명규정(서로 다른 idx)','두 규정 모두 색인','같은 이름 2건(idx 990001, 990003)',{published:s.published,failed:s.failed,ids:same.results?.map(idxOf)},s.published&&same.results?.length===2);
@@ -83,3 +100,4 @@ try{
 mkdirSync('reports',{recursive:true});writeFileSync('reports/r2-lifecycle.json',JSON.stringify({scope:'unmodified scripts/r2/sync.ts with scripted ALIO and file-backed R2; production acceptance gate recorded but bypassed (fixture corpus lacks its named regulations)',results},null,1));
 console.table(results.map(r=>({scenario:r.scenario,check:r.check,pass:r.pass?'PASS':'FAIL',actual:r.actual.slice(0,90)})));
 rmSync(dir,{recursive:true,force:true});
+if(results.some(r=>!r.pass))process.exitCode=1;
